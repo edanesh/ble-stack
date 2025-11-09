@@ -6,7 +6,7 @@ from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
 
 # --- Configuration ---
-MQTT_BROKER_HOST = "192.168.0.44" 
+MQTT_BROKER_HOST = "localhost" #"192.168.0.44" 
 MQTT_BROKER_PORT = 1883
 MQTT_TOPIC_TEMPLATE = "ble/gateway/{gateway_id}/event"
 GATEWAY_ID = "ble_gateway_01"
@@ -22,6 +22,7 @@ TARGET_DEVICE_NAMES = {
 
 # BLE Configuration
 TEMP1_HANDLE = 17
+TEMP2_HANDLE = 20  # MCU temperature
 HUMIDITY_CHARACTERISTIC_UUID = "00002a6f-0000-1000-8000-00805f9b34fb"
 PRESSURE_CHARACTERISTIC_UUID = "00002a6d-0000-1000-8000-00805f9b34fb"
 METHANE_CHARACTERISTIC_UUID = "12345678-1234-5678-1234-56789abcde01"
@@ -101,7 +102,16 @@ async def handle_device(target_name: str):
     
     while True:
         try:
-            device = await BleakScanner.find_device_by_name(target_name, timeout=SCAN_TIMEOUT_SECONDS)
+            # Use BleakScanner.find_device_by_name in a guarded way. If the adapter fails
+            # Bleak may raise; catch those exceptions and retry instead of allowing
+            # the whole process to crash.
+            try:
+                device = await BleakScanner.find_device_by_name(target_name, timeout=SCAN_TIMEOUT_SECONDS)
+            except Exception as e:
+                # Likely adapter failure or internal scanner crash. Log and retry after delay.
+                print(f"[{target_name}] ⚠️ BLE adapter/scan error: {e}. Will retry scan in {RECONNECTION_INTERVAL_SECONDS}s.")
+                await asyncio.sleep(RECONNECTION_INTERVAL_SECONDS)
+                continue
             if not device:
                 print(f"[{target_name}] ✗ Device not found during scan. Will retry after {RECONNECTION_INTERVAL_SECONDS}s.")
                 await asyncio.sleep(RECONNECTION_INTERVAL_SECONDS)
@@ -132,6 +142,8 @@ async def handle_device(target_name: str):
                             # Read sensor data
                             temp_data = await client.read_gatt_char(TEMP1_HANDLE)
                             await asyncio.sleep(0.1)
+                            temp_mcu_data = await client.read_gatt_char(TEMP2_HANDLE)
+                            await asyncio.sleep(0.1)
                             hum_data = await client.read_gatt_char(HUMIDITY_CHARACTERISTIC_UUID)
                             await asyncio.sleep(0.1)
                             pres_data = await client.read_gatt_char(PRESSURE_CHARACTERISTIC_UUID)
@@ -140,11 +152,13 @@ async def handle_device(target_name: str):
 
                             # Parse and add to payload
                             temp = parse_temperature(temp_data)
+                            temp_mcu = parse_temperature(temp_mcu_data)
                             hum = parse_humidity(hum_data)
                             pres = parse_pressure(pres_data)
                             methane = parse_methane(methane_data)
 
                             if temp is not None: sensor_data["temperature"] = temp
+                            if temp_mcu is not None: sensor_data["temperature_mcu"] = temp_mcu
                             if hum is not None: sensor_data["humidity"] = hum
                             if pres is not None: sensor_data["pressure"] = pres
                             if methane is not None: sensor_data["methane"] = methane
@@ -207,14 +221,36 @@ async def main():
 
 # --- Script Execution ---
 if __name__ == "__main__":
+    # Run the main asyncio loop inside a restart loop. If the BLE adapter or the
+    # asyncio event loop crashes for any reason, catch the exception, wait, and
+    # restart the whole main loop. This prevents the script from exiting in the
+    # field when the adapter fails transiently.
     try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n🛑 Stopping gateway by user request.")
-    except Exception as e:
-        print(f"❌ CRITICAL: Main loop error: {e}")
+        while True:
+            try:
+                asyncio.run(main())
+                # If main ever returns normally, break out (clean shutdown)
+                break
+            except KeyboardInterrupt:
+                print("\n🛑 Stopping gateway by user request.")
+                break
+            except Exception as e:
+                # Log and restart after a pause
+                print(f"❌ CRITICAL: Main loop crashed: {e}. Restarting in {RECONNECTION_INTERVAL_SECONDS}s...")
+                try:
+                    # Best-effort clean up: stop MQTT loop if active
+                    if mqtt_client.is_connected():
+                        mqtt_client.loop_stop()
+                        mqtt_client.disconnect()
+                except Exception:
+                    pass
+                asyncio.sleep(RECONNECTION_INTERVAL_SECONDS)
+        
     finally:
-        if mqtt_client.is_connected():
-            mqtt_client.loop_stop()
-            mqtt_client.disconnect()
+        try:
+            if mqtt_client.is_connected():
+                mqtt_client.loop_stop()
+                mqtt_client.disconnect()
+        except Exception:
+            pass
         print("Gateway stopped.")

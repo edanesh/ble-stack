@@ -7,7 +7,7 @@ import struct
 from datetime import datetime
 
 # --- Configuration ---
-BLE_DEVICE_NAME = "QUAN"  # Set sensor name
+BLE_DEVICE_NAME = "QUAN-05"  # Set sensor name
 BLE_DEVICE_ADDRESS = None  # Or set MAC address directly eg "C0:CE:86:B4:B2:97"
 
 
@@ -15,12 +15,12 @@ TEMP1_CHARACTERISTIC_UUID = "00002a6e-0000-1000-8000-00805f9b34fb"  # Standard t
 TEMP2_CHARACTERISTIC_UUID = "00002a6e-0000-1000-8000-00805f9b34fb"  # Set this if you have a second, different temp UUID
 TEMP1_CHARACTERISTIC_HANDLE = 17
 TEMP2_CHARACTERISTIC_HANDLE = 20
-HUMIDITY_CHARACTERISTIC_UUID = "00002a6f-0000-1000-8000-00805f9b34fb"  # Standard humidity UUID
+HUMIDITY_CHARACTERISTIC_UUID = "00002a6f-0000-1000-8000-00805f9b34fb"  # Standard humidity UUIDdocker
 PRESSURE_CHARACTERISTIC_UUID = "00002a6d-0000-1000-8000-00805f9b34fb"  # Standard pressure UUID
 CUSTOM_CHARACTERISTIC_UUID = "12345678-1234-5678-1234-56789abcde01"
 
-MQTT_BROKER_HOST = "192.168.0.44" #"localhost"
-MQTT_BROKER_PORT = 1883
+MQTT_BROKER_HOST = "localhost" # "192.168.0.44"
+MQTT_BROKER_PORT = 1884 # edit as needed
 MQTT_TOPIC_TEMPLATE = "ble/gateway/{gateway_id}/event"
 GATEWAY_ID = "ble_gateway_01"
 
@@ -129,7 +129,7 @@ class BLETemperatureSensor:
         try:
             # '<' means little-endian, 'H' means unsigned short (2 bytes).
             raw_value = struct.unpack('<H', data)[0]
-            return raw_value
+            return raw_value * 10 # Convert to ppm 
         except (struct.error, IndexError) as e:
             print(f"Error parsing methane data: {e}. Raw data: {data.hex()}")
             return None
