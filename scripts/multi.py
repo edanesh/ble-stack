@@ -9,20 +9,13 @@ from bleak.exc import BleakError
 import traceback # For detailed error printing
 
 # --- Configuration ---
-MQTT_BROKER_HOST = "192.168.0.44" #"localhost" if running from Pi directly
-MQTT_BROKER_PORT = 1883
+MQTT_BROKER_HOST = "localhost" # "192.168.0.44" or "localhost" if running from Pi directly
+MQTT_BROKER_PORT = 1884 # 1883
 #MQTT_TOPIC = "ble/gateway/{gateway_id}/event"
 MQTT_TOPIC_TEMPLATE = "ble/gateway/{gateway_id}/event"
 GATEWAY_ID = "ble_gateway_01"
 
-# TODO: Define ALL your target sensor names here
-TARGET_DEVICE_NAMES = {
-    "QUAN-01",
-    "QUAN-02",
-    "QUAN-03",
-    "QUAN-04",
-    "QUAN-05"
-}
+TARGET_DEVICE_NAME_PREFIX = "QUAN"
 
 # --- BLE Characteristics Configuration ---
 # Define Handles AND UUIDs based on the engineer's script
@@ -40,9 +33,15 @@ METHANE_CHARACTERISTIC_UUID = "12345678-1234-5678-1234-56789abcde01" # Example C
 READ_INTERVAL_SECONDS = 60 # How often to read data from connected sensors
 RECONNECTION_INTERVAL_SECONDS = 30 # How long to wait before retrying a failed connection
 SCAN_TIMEOUT_SECONDS = 15.0 # How long to scan if a device isn't found immediately
+DEVICE_DISCOVERY_INTERVAL_SECONDS = 30.0 # How often to scan for new matching devices
+MAX_EMPTY_READ_CYCLES = 3 # Force a reconnect if a device stays connected but yields no data
+MAX_CONNECT_FAILURES = 3 # Let the main discovery loop rediscover a device after repeated connect failures
+MQTT_RECONNECT_MIN_DELAY_SECONDS = 1
+MQTT_RECONNECT_MAX_DELAY_SECONDS = 30
 
 # --- MQTT Setup ---
 mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+mqtt_reconnect_lock = asyncio.Lock()
 
 # Basic logging for diagnostics (set to DEBUG for more verbosity)
 logging.basicConfig(level=logging.INFO)
@@ -53,13 +52,59 @@ def on_connect(client, userdata, flags, rc, properties=None):
     else:
         print(f"❌ Failed to connect to MQTT Broker, return code {rc}\n")
 
+def on_disconnect(client, userdata, disconnect_flags, rc, properties=None):
+    if rc == 0:
+        print("MQTT client disconnected.")
+    else:
+        print(f"⚠️ MQTT disconnected unexpectedly (rc={rc}). Reconnect loop will retry.")
+
+
+async def ensure_mqtt_connected():
+    if mqtt_client.is_connected():
+        return True
+
+    async with mqtt_reconnect_lock:
+        if mqtt_client.is_connected():
+            return True
+
+        try:
+            await asyncio.to_thread(mqtt_client.reconnect)
+            return mqtt_client.is_connected()
+        except Exception as e:
+            print(f"⚠️ MQTT reconnect attempt failed: {e}")
+            return False
+
+
+async def publish_sensor_data(topic, payload, target_name):
+    if not await ensure_mqtt_connected():
+        print(f"[{target_name}] ⚠️ MQTT client disconnected, cannot publish.")
+        return False
+
+    message_info = mqtt_client.publish(topic, payload, qos=1)
+    if message_info.rc != mqtt.MQTT_ERR_SUCCESS:
+        print(f"[{target_name}] ❌ Failed to queue MQTT publish (rc={message_info.rc}).")
+        return False
+
+    await asyncio.to_thread(message_info.wait_for_publish)
+    if message_info.is_published():
+        print(f"[{target_name}] ✔️ Published data.")
+        return True
+
+    print(f"[{target_name}] ❌ MQTT publish did not complete.")
+    return False
+
 mqtt_client.on_connect = on_connect
+mqtt_client.on_disconnect = on_disconnect
+mqtt_client.reconnect_delay_set(
+    min_delay=MQTT_RECONNECT_MIN_DELAY_SECONDS,
+    max_delay=MQTT_RECONNECT_MAX_DELAY_SECONDS,
+)
+
 try:
-    mqtt_client.connect(MQTT_BROKER_HOST, MQTT_BROKER_PORT, 60)
+    mqtt_client.connect_async(MQTT_BROKER_HOST, MQTT_BROKER_PORT, 60)
     mqtt_client.loop_start()
 except Exception as e:
-    print(f"❌ CRITICAL: Could not connect to MQTT Broker on startup: {e}")
-    # Consider exiting or implementing retry logic
+    print(f"❌ CRITICAL: Could not start MQTT client loop: {e}")
 
 
 # --- Data Parsing Functions (From Engineer, Methane updated) ---
@@ -125,7 +170,7 @@ def parse_methane(data: bytearray): # Use specific name
         # '<' means little-endian, 'H' means unsigned short (2 bytes).
         raw_value = struct.unpack('<H', data)[0]
         # Apply the known scaling factor.
-        methane_ppm = raw_value * 10.0
+        methane_ppm = raw_value  # Assuming the raw value is in PPM units
         return round(methane_ppm, 2)
     except (struct.error, IndexError) as e:
         # This will catch errors if the data is not 2 bytes long.
@@ -249,11 +294,11 @@ async def discover_and_read_sensors(client, target_name):
     using notification-based approach first, then fallback to polling.
     """
     sensor_data = {}
-    
+
     try:
         print(f"[{target_name}] Discovering services and characteristics...")
         services = client.services  # Use property instead of method
-        
+
         # Build a map of all available characteristics
         char_map = {}
         for service in services:
@@ -262,41 +307,43 @@ async def discover_and_read_sensors(client, target_name):
                 print(f"[{target_name}]   Characteristic: {char.uuid} (handle {char.handle}) - {char.properties}")
                 char_map[char.uuid.lower()] = char
                 char_map[str(char.handle)] = char
-        
+
         # Send wake-up command to ensure sensors are active (only on first connection)
         print(f"[{target_name}] 📤 Sending sensor wake-up command...")
         await try_wake_up_sensors(client, target_name, char_map)
         await asyncio.sleep(1.0)  # Brief delay for sensor initialization
-        
+
         print(f"[{target_name}] 📖 Using direct polling for reliable data collection")
-        
+
         # Fallback to polling if notifications didn't work
         print(f"[{target_name}] 📖 Falling back to polling-based sensor reading...")
-        
+
         # Temperature reading strategies (multiple fallbacks)
         temp_value = await try_read_temperature(client, target_name, char_map)
         if temp_value is not None:
             sensor_data["temperature"] = temp_value
-            
-        # Humidity reading strategies  
+
+        # Humidity reading strategies
         hum_value = await try_read_humidity(client, target_name, char_map)
         if hum_value is not None:
             sensor_data["humidity"] = hum_value
-            
+
         # Pressure reading strategies
         pres_value = await try_read_pressure(client, target_name, char_map)
         if pres_value is not None:
             sensor_data["pressure"] = pres_value
-            
+
         # Methane reading strategies
         methane_value = await try_read_methane(client, target_name, char_map)
         if methane_value is not None:
             sensor_data["methane"] = methane_value
-            
+
+        return sensor_data
+    except BleakError:
+        raise
     except Exception as e:
         print(f"[{target_name}] Error during service discovery: {e}")
-        
-    return sensor_data
+        raise
 
 async def safe_read_characteristic(client, target_name, identifier, description):
     """Safely read a characteristic by UUID or handle with error handling."""
@@ -436,141 +483,158 @@ async def try_read_methane(client, target_name, char_map):
     
     print(f"[{target_name}] No valid methane characteristic found")
     return None
-async def handle_device(target_name: str):
-    """Manages finding, connecting, and reading data for a single target device name."""
-    print(f"[{target_name}] Task started. Looking for device...")
-    device = None
-    
-    while True: # Outer loop for finding/reconnecting
-        # Find the device by name
+async def handle_device(target_name: str, device_address: str):
+    """Manage connection and reads for a discovered device without performing extra scans."""
+    print(f"[{target_name}] Task started for discovered device {device_address}.")
+    connect_failures = 0
+
+    while connect_failures < MAX_CONNECT_FAILURES:
+        client = BleakClient(device_address, timeout=30.0)
+
         try:
-            device = await BleakScanner.find_device_by_name(target_name, timeout=SCAN_TIMEOUT_SECONDS)
-            if not device:
-                print(f"[{target_name}] ✗ Device not found during scan. Will retry after {RECONNECTION_INTERVAL_SECONDS}s.")
+            print(f"[{target_name}] Attempting connection to {device_address}...")
+            await client.connect()
+            if not client.is_connected:
+                connect_failures += 1
+                print(f"[{target_name}] ⚠️ Failed to establish connection. Attempt {connect_failures}/{MAX_CONNECT_FAILURES}.")
                 await asyncio.sleep(RECONNECTION_INTERVAL_SECONDS)
-                continue # Go back to scanning
+                continue
 
-            rssi = getattr(device, 'rssi', None)
-            if rssi is not None:
-                print(f"[{target_name}] ✓ Device found: {device.address} (RSSI {rssi} dBm). Attempting connection...")
-            else:
-                print(f"[{target_name}] ✓ Device found: {device.address}. Attempting connection...")
+            print(f"[{target_name}] ✅ Connected.")
+            connect_failures = 0
+            empty_read_cycles = 0
 
-            # Use explicit client.connect()/disconnect() to control backoff/retries more reliably.
-            client = BleakClient(device, timeout=30.0)
+            while client.is_connected:
+                print(f"[{target_name}] Reading sensor data...")
+                base_sensor_data = {
+                    "deviceName": target_name,
+                    "deviceMac": device_address,
+                    "gatewayId": GATEWAY_ID,
+                }
 
-            try:
-                await client.connect()
-                if client.is_connected:
-                    print(f"[{target_name}] ✅ Connected.")
-
-                    while client.is_connected: # Inner loop for reading data while connected
-                        print(f"[{target_name}] Reading sensor data...")
-                        base_sensor_data = {"deviceName": target_name, "deviceMac": device.address, "gatewayId": GATEWAY_ID}
-                        read_successful = True
-                        
-                        try:
-                            # Use discovery-based robust sensor reading
-                            discovered_sensors = await discover_and_read_sensors(client, target_name)
-                            
-                            # Merge discovered sensor data with base data
-                            sensor_data = {**base_sensor_data, **discovered_sensors}
-                            
-                            print(f"[{target_name}] Successfully read {len(discovered_sensors)} sensors: {list(discovered_sensors.keys())}")
-
-                        except BleakError as e:
-                            print(f"[{target_name}] ⚠️ GATT Error reading data: {e}. Will attempt reconnect.")
-                            read_successful = False
-                            # Give device a moment to recover before reconnect attempt
-                            await asyncio.sleep(5)
-                            break # Break inner loop to trigger reconnect
-                        except Exception as e:
-                            print(f"[{target_name}] ⚠️ Error during read/parse cycle: {e}")
-                            traceback.print_exc()
-                            read_successful = False
-                            # Wait and retry reading in the next cycle
-                            await asyncio.sleep(READ_INTERVAL_SECONDS / 2) 
-
-                        # --- Publish to MQTT if read was successful ---
-                        if read_successful and len(discovered_sensors) > 0 : # Check if we have actual sensor fields
-                             if mqtt_client.is_connected():
-                                topic = MQTT_TOPIC_TEMPLATE.format(gateway_id=GATEWAY_ID)
-                                result, _ = mqtt_client.publish(topic, json.dumps(sensor_data))
-                                if result == 0:
-                                    print(f"[{target_name}] ✔️ Published data.")
-                                else:
-                                    print(f"[{target_name}] ❌ Failed to publish data.")
-                             else:
-                                print(f"[{target_name}] ⚠️ MQTT client disconnected, cannot publish.")
-                        elif read_successful:
-                             print(f"[{target_name}] ⚠️ No sensor data discovered, nothing to publish.")
-
-
-                        # Wait before next read cycle (longer for notification mode)
-                        wait_time = READ_INTERVAL_SECONDS if len(discovered_sensors) == 0 else READ_INTERVAL_SECONDS * 2
-                        print(f"[{target_name}] Waiting {wait_time} seconds...")
-                        await asyncio.sleep(wait_time)
-                else:
-                    print(f"[{target_name}] ⚠️ Failed to establish connection after finding device.")
-            except Exception as e:
-                print(f"[{target_name}] ❌ Exception during connect/session: {e}")
-                traceback.print_exc()
-            finally:
                 try:
-                    if client and client.is_connected:
-                        # Clean up notifications before disconnecting
-                        print(f"[{target_name}] 🔇 Cleaning up notifications...")
-                        try:
-                            # Stop all notifications (best effort)
-                            services = client.services
-                            for service in services:
-                                for char in service.characteristics:
-                                    if 'notify' in [prop.lower() for prop in char.properties]:
-                                        try:
-                                            await client.stop_notify(char.uuid)
-                                        except:
-                                            pass  # Ignore errors during cleanup
-                        except:
-                            pass  # Ignore errors during cleanup
-                            
-                        await client.disconnect()
-                        print(f"[{target_name}] 🔒 Client disconnected cleanly in finally block.")
-                except Exception:
-                    # ignore errors on final disconnect
-                    pass
+                    discovered_sensors = await discover_and_read_sensors(client, target_name)
+                    sensor_data = {**base_sensor_data, **discovered_sensors}
+                    print(f"[{target_name}] Successfully read {len(discovered_sensors)} sensors: {list(discovered_sensors.keys())}")
+                except BleakError as e:
+                    print(f"[{target_name}] ⚠️ GATT Error reading data: {e}. Will attempt reconnect.")
+                    await asyncio.sleep(5)
+                    break
+                except Exception as e:
+                    print(f"[{target_name}] ⚠️ Error during read/parse cycle: {e}")
+                    traceback.print_exc()
+                    break
+
+                if discovered_sensors:
+                    empty_read_cycles = 0
+                    topic = MQTT_TOPIC_TEMPLATE.format(gateway_id=GATEWAY_ID)
+                    await publish_sensor_data(topic, json.dumps(sensor_data), target_name)
+                else:
+                    empty_read_cycles += 1
+                    print(
+                        f"[{target_name}] ⚠️ No sensor data discovered, cycle "
+                        f"{empty_read_cycles}/{MAX_EMPTY_READ_CYCLES}."
+                    )
+                    if empty_read_cycles >= MAX_EMPTY_READ_CYCLES:
+                        print(f"[{target_name}] ⚠️ Connected but not receiving data. Forcing reconnect.")
+                        break
+
+                wait_time = READ_INTERVAL_SECONDS if not discovered_sensors else READ_INTERVAL_SECONDS * 2
+                print(f"[{target_name}] Waiting {wait_time} seconds...")
+                await asyncio.sleep(wait_time)
 
         except BleakError as e:
+            connect_failures += 1
             error_msg = str(e).lower()
             if "peer removed pairing information" in error_msg or "code=14" in error_msg:
                 print(f"[{target_name}] 🔑 Pairing cache issue detected. Device was likely reflashed.")
                 print(f"[{target_name}] 💡 To fix: Go to System Settings > Bluetooth, find {target_name}, click 'i' and 'Forget Device'")
-                print(f"[{target_name}] 🔄 Will retry connection attempt...")
             else:
-                print(f"[{target_name}] ❌ BLE Error during connection/scan: {e}. Retrying...")
+                print(f"[{target_name}] ❌ BLE Error during connection: {e}")
+            print(f"[{target_name}] Retry attempt {connect_failures}/{MAX_CONNECT_FAILURES}.")
         except asyncio.TimeoutError:
-             print(f"[{target_name}] ❌ Timeout during scan/connection. Retrying...")
+            connect_failures += 1
+            print(f"[{target_name}] ❌ Timeout during connection. Attempt {connect_failures}/{MAX_CONNECT_FAILURES}.")
         except Exception as e:
-            print(f"[{target_name}] ❌ Unexpected Error: {e}. Retrying...")
+            connect_failures += 1
+            print(f"[{target_name}] ❌ Unexpected Error: {e}. Attempt {connect_failures}/{MAX_CONNECT_FAILURES}.")
             traceback.print_exc()
-        
-        # General wait before retrying connection/scan loop
-        print(f"[{target_name}] Retrying connection/scan after {RECONNECTION_INTERVAL_SECONDS} seconds...")
+        finally:
+            try:
+                if client.is_connected:
+                    print(f"[{target_name}] 🔇 Cleaning up notifications...")
+                    try:
+                        services = client.services
+                        for service in services:
+                            for char in service.characteristics:
+                                if 'notify' in [prop.lower() for prop in char.properties]:
+                                    try:
+                                        await client.stop_notify(char.uuid)
+                                    except Exception:
+                                        pass
+                    except Exception:
+                        pass
+
+                    await client.disconnect()
+                    print(f"[{target_name}] 🔒 Client disconnected cleanly in finally block.")
+            except Exception:
+                pass
+
+        print(f"[{target_name}] Retrying connection after {RECONNECTION_INTERVAL_SECONDS} seconds...")
         await asyncio.sleep(RECONNECTION_INTERVAL_SECONDS)
+
+    print(f"[{target_name}] Exiting task after repeated connection failures. Waiting for rediscovery.")
+
+
+async def discover_target_devices():
+    """Scan for BLE devices and return matching device names mapped to addresses."""
+    print(
+        f"🔎 Scanning for BLE devices whose name starts with {TARGET_DEVICE_NAME_PREFIX} "
+        f"for {SCAN_TIMEOUT_SECONDS} seconds..."
+    )
+    devices = await BleakScanner.discover(timeout=SCAN_TIMEOUT_SECONDS)
+
+    matching_devices = {}
+    for device in devices:
+        device_name = (device.name or "").strip()
+        if device_name.startswith(TARGET_DEVICE_NAME_PREFIX):
+            matching_devices[device_name] = device.address
+
+    if matching_devices:
+        print(f"🔎 Found matching devices: {sorted(matching_devices)}")
+    else:
+        print(f"🔎 No BLE devices found with name prefix {TARGET_DEVICE_NAME_PREFIX}.")
+
+    return matching_devices
 
 
 # --- Main Coroutine ---
 async def main():
     print("🚀 Starting Multi-Device GATT BLE Gateway...")
-    # Create and start a task for each device name in our target list,
-    # staggering startups to avoid bursting many simultaneous connections.
-    tasks = []
-    for name in sorted(TARGET_DEVICE_NAMES):
-        tasks.append(asyncio.create_task(handle_device(name)))
-        # Small stagger between starting tasks (helps adapters that struggle with many connects)
-        await asyncio.sleep(0.5)
+    active_tasks = {}
 
-    # Run all tasks concurrently and indefinitely
-    await asyncio.gather(*tasks)
+    while True:
+        discovered_devices = await discover_target_devices()
+
+        for name, task in list(active_tasks.items()):
+            if task.done():
+                try:
+                    task.result()
+                except Exception as e:
+                    print(f"[{name}] ⚠️ Device task ended with error: {e}")
+                del active_tasks[name]
+
+        for name in sorted(discovered_devices):
+            existing_task = active_tasks.get(name)
+            if existing_task and not existing_task.done():
+                continue
+
+            device_address = discovered_devices[name]
+            print(f"[{name}] Starting device task from discovery scan at {device_address}.")
+            active_tasks[name] = asyncio.create_task(handle_device(name, device_address))
+            await asyncio.sleep(0.5)
+
+        await asyncio.sleep(DEVICE_DISCOVERY_INTERVAL_SECONDS)
 
 
 # --- Script Execution ---

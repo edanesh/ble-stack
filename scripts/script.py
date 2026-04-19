@@ -7,7 +7,7 @@ import struct
 from datetime import datetime
 
 # --- Configuration ---
-BLE_DEVICE_NAME = "QUAN-05"  # Set sensor name
+BLE_DEVICE_NAME = "QUAN-4CF49657"  # Set sensor name
 BLE_DEVICE_ADDRESS = None  # Or set MAC address directly eg "C0:CE:86:B4:B2:97"
 
 
@@ -129,7 +129,7 @@ class BLETemperatureSensor:
         try:
             # '<' means little-endian, 'H' means unsigned short (2 bytes).
             raw_value = struct.unpack('<H', data)[0]
-            return raw_value * 10 # Convert to ppm 
+            return raw_value # assuming raw value from methane sensor is already in PPM 
         except (struct.error, IndexError) as e:
             print(f"Error parsing methane data: {e}. Raw data: {data.hex()}")
             return None
@@ -175,7 +175,7 @@ class BLETemperatureSensor:
         key, val = await self.read_characteristic(client, TEMP1_CHARACTERISTIC_HANDLE, TEMP1_CHARACTERISTIC_UUID, "Temperature", self.parse_temperature, key_name="temperature")
         if key: sensor_data[key] = val
         
-        key, val = await self.read_characteristic(client, TEMP2_CHARACTERISTIC_HANDLE, TEMP2_CHARACTERISTIC_UUID, "Temperature 2", self.parse_temperature, key_name="temperature2")
+        key, val = await self.read_characteristic(client, TEMP2_CHARACTERISTIC_HANDLE, TEMP2_CHARACTERISTIC_UUID, "Temperature_mcu", self.parse_temperature, key_name="temperature_mcu")
         if key: sensor_data[key] = val
 
         key, val = await self.read_characteristic(client, None, HUMIDITY_CHARACTERISTIC_UUID, "Humidity", self.parse_humidity)
@@ -184,7 +184,7 @@ class BLETemperatureSensor:
         key, val = await self.read_characteristic(client, None, PRESSURE_CHARACTERISTIC_UUID, "Pressure", self.parse_pressure)
         if key: sensor_data[key] = val
 
-        key, val = await self.read_characteristic(client, None, CUSTOM_CHARACTERISTIC_UUID, "Custom Data", self.parse_custom_data)
+        key, val = await self.read_characteristic(client, None, CUSTOM_CHARACTERISTIC_UUID, "Methane", self.parse_custom_data)
         if key: sensor_data[key] = val
 
         return sensor_data if sensor_data else None
@@ -249,6 +249,10 @@ async def main():
     try:
         await sensor.run()
     except KeyboardInterrupt:
+        print("\nKeyboardInterrupt detected. Stopping...")
+    except Exception as e:
+        print(f"An unhandled error occurred in main: {e}")
+    finally:
         await sensor.stop()
 
 if __name__ == "__main__":
