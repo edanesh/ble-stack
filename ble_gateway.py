@@ -21,6 +21,7 @@ Firmware encoding (see app_ble.c / app_sensors.h):
 import asyncio
 import json
 import logging
+import signal
 import struct
 import traceback
 
@@ -422,8 +423,13 @@ async def discover_target_devices() -> dict[str, str]:
 async def main() -> None:
     print("🚀 Starting QUAN BLE → MQTT gateway...")
     active_tasks: dict[str, asyncio.Task] = {}
+    shutdown_event = asyncio.Event()
 
-    while True:
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, shutdown_event.set)
+
+    while not shutdown_event.is_set():
         discovered = await discover_target_devices()
 
         # Reap finished tasks
@@ -444,7 +450,20 @@ async def main() -> None:
             active_tasks[name] = asyncio.create_task(handle_device(name, address))
             await asyncio.sleep(0.5)
 
-        await asyncio.sleep(DEVICE_DISCOVERY_INTERVAL_SECONDS)
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(shutdown_event.wait()),
+                timeout=DEVICE_DISCOVERY_INTERVAL_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            pass
+
+    # Cancel all device tasks on shutdown
+    print("🛑 Shutdown signal received — cancelling device tasks...")
+    for task in active_tasks.values():
+        task.cancel()
+    if active_tasks:
+        await asyncio.gather(*active_tasks.values(), return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
@@ -454,8 +473,6 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n🛑 Stopped by user.")
     except Exception as e:
         print(f"❌ CRITICAL: {e}")
         traceback.print_exc()
